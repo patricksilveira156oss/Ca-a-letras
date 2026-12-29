@@ -2612,12 +2612,12 @@
         };
 
         // Piso interno e placas modulares
-        box(0,-0.22,0,76,0.44,58,floorDark);
+        box(0,-0.208,0,76,0.44,58,floorDark); // topo acima do chão base (evita piscar)
         for(let x=-34;x<=34;x+=4) for(let z=-25;z<=25;z+=4) {
-          box(x,0.015,z,3.88,0.035,3.88,((x+z)/4)%2===0?floorPlate:steelDark);
+          box(x,0.035,z,3.88,0.035,3.88,((x+z)/4)%2===0?floorPlate:steelDark);
         }
         // Trilhos de segurança e faixas de perigo no perímetro frontal
-        for(let x=-34;x<=34;x+=2.4) box(x,0.045,27.2,1.15,0.045,0.16,hazard);
+        for(let x=-34;x<=34;x+=2.4) box(x,0.065,27.2,1.15,0.045,0.16,hazard);
 
         // Paredes laterais e parede traseira em módulos reforçados (frente aberta para jogar)
         box(0,7.2,-28,76,14.4,1.4,wallPanel);
@@ -2730,6 +2730,13 @@
         }
         box(19,1.1,17,4.2,2.2,2.8,steelDark); box(19,2.25,17,4.35,0.18,2.95,steelLight);
         for(let x of [17.5,20.5]) cylinder(x,0.55,18.55,0.55,0.55,0.32,steelDark,'x');
+
+        // Colisões das três paredes (traseira e laterais); a frente fica aberta
+        wallBoxes.push(
+          { minX: -38, maxX: 38, minZ: -28.7, maxZ: -26.4, topY: 14.4 },
+          { minX: -38, maxX: -36.3, minZ: -29, maxZ: 29, topY: 14.4 },
+          { minX: 36.3, maxX: 38, minZ: -29, maxZ: 29, topY: 14.4 }
+        );
 
         // Colisões para os obstáculos do piso; passarelas e escadas permanecem visuais/jogáveis no térreo
         [
@@ -6534,7 +6541,43 @@
     const enemyGroundRayOrigin = new THREE.Vector3();
     const enemyGroundRayDirection = new THREE.Vector3(0, -1, 0);
 
+    // Altura da areia da fase 1 (mesma fórmula usada para desenhar o terreno)
+    function getDesertHeight(x, z) {
+      let h = 0.08 + Math.sin(x * 0.18 + z * 0.12) * 0.14 + Math.cos(x * 0.14 - z * 0.20) * 0.12;
+      const d = Math.hypot(x, z);
+      if (d > 34) h += Math.pow(Math.min(1, (d - 34) / 16), 1.45) * 3.2;
+      const spawn = Math.hypot(x, z - 34);
+      if (spawn < 6.5) {
+        const blend = Math.max(0, (spawn - 2.5) / 4.0);
+        h = h * blend + 0.04 * (1 - blend);
+      }
+      return Math.max(0.02, h);
+    }
+
+    // Altura da areia da fase 5 (mesma fórmula do terreno de Marte)
+    function getMarsHeight(x, z) {
+      let h = 0.16 + Math.sin(x * 0.15 + z * 0.09) * 0.34 + Math.cos(x * 0.10 - z * 0.17) * 0.26 +
+        Math.sin(x * 0.42 + z * 0.35) * 0.08;
+      const d = Math.hypot(x, z);
+      if (d > 34) h += Math.pow(Math.min(1, (d - 34) / 16), 1.45) * 4.2;
+      const spawn = Math.hypot(x, z - 34);
+      if (spawn < 6.5) {
+        const blend = Math.max(0, (spawn - 2.5) / 4.0);
+        h = h * blend + 0.10 * (1 - blend);
+      }
+      return Math.max(0.03, h);
+    }
+
     function getEnemyGroundY(x, z) {
+      if (activeArenaTheme === 'mars') {
+        return Math.max(getMarsHeight(x, z), getMarsHeight(x - 0.6, z), getMarsHeight(x + 0.6, z),
+          getMarsHeight(x, z - 0.6), getMarsHeight(x, z + 0.6));
+      }
+      if (activeArenaTheme === 'desert_base') {
+        // Usa o ponto mais alto sob os pés para o robô não afundar na encosta
+        return Math.max(getDesertHeight(x, z), getDesertHeight(x - 0.6, z), getDesertHeight(x + 0.6, z),
+          getDesertHeight(x, z - 0.6), getDesertHeight(x, z + 0.6));
+      }
       // Na cratera lunar, consulta somente a malha esculpida do solo.
       // Assim o robô acompanha crateras e elevações sem grudar em rochas.
       if (!activeWalkableTerrainMesh) return 0;
@@ -6548,7 +6591,110 @@
       return 0;
     }
 
-    function findFreeArenaPoint(minDistFromPlayer = 10) {
+    // =========================================================================
+    // COLISÃO DE INIMIGOS E LETRAS (FASES 1 e 4)
+    // Usa o tamanho real dos objetos desenhados no cenário, e não apenas os
+    // colisores manuais, e considera o raio visual de cada robô e letra.
+    // =========================================================================
+    const SOLID_NPC_THEMES = ['desert_base', 'houses', 'mars', 'lunar_base_interior_highpoly'];
+    const LETTER_RADIUS = 1.5; // cubo de 2.1 girando (meia diagonal)
+    let npcBoxes = [];
+    let npcReachable = [];
+
+    function enemyBodyRadius(r) { return 0.95 * (r.bodyScale || 1); }
+
+    function buildNpcColliders() {
+      npcBoxes = [];
+      npcReachable = [];
+      if (!SOLID_NPC_THEMES.includes(activeArenaTheme)) return;
+      arenaGroup.updateMatrixWorld(true);
+      const box = new THREE.Box3();
+      arenaGroup.traverse(o => {
+        if (!o.isMesh || !o.geometry) return;
+        if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+        box.copy(o.geometry.boundingBox).applyMatrix4(o.matrixWorld);
+        const w = box.max.x - box.min.x;
+        const d = box.max.z - box.min.z;
+        // Ignora piso/decalques, telhados e itens aéreos, e malhas gigantes
+        if (box.max.y < 0.45 || box.min.y > 3.2 || (w > 30 && d > 30)) return;
+        npcBoxes.push({ minX: box.min.x, maxX: box.max.x, minZ: box.min.z, maxZ: box.max.z });
+      });
+      wallBoxes.forEach(b => {
+        if (!b.ellipse && !(b.bottomY > 3.2)) npcBoxes.push(b);
+      });
+    }
+
+    function isNpcBlocked(x, z, radius) {
+      if (Math.abs(x) > 49.0 - radius || Math.abs(z) > 49.0 - radius) return true;
+      for (const b of npcBoxes) {
+        const dx = x - Math.max(b.minX, Math.min(x, b.maxX));
+        const dz = z - Math.max(b.minZ, Math.min(z, b.maxZ));
+        if (dx * dx + dz * dz < radius * radius) return true;
+      }
+      return false;
+    }
+
+    // Mapa dos pontos que o jogador consegue alcançar a partir do início,
+    // para nenhuma letra nascer em área fechada.
+    function buildReachablePoints(startX, startZ) {
+      npcReachable = [];
+      if (!SOLID_NPC_THEMES.includes(activeArenaTheme)) return;
+      const seen = new Set([startX + ',' + startZ]);
+      const queue = [[startX, startZ]];
+      for (let i = 0; i < queue.length; i++) {
+        const [x, z] = queue[i];
+        // Fase 1: letras nascem antes do morro da borda
+        const onRim = (activeArenaTheme === 'desert_base' || activeArenaTheme === 'mars') && Math.hypot(x, z) > 34.5;
+        // Fase 15: letras e robôs nascem somente dentro da base
+        const outside = activeArenaTheme === 'lunar_base_interior_highpoly' && (Math.abs(x) > 35 || z < -26 || z > 27);
+        if (!onRim && !outside && !isNpcBlocked(x, z, LETTER_RADIUS)) npcReachable.push([x, z]);
+        for (const [sx, sz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const nx = x + sx, nz = z + sz, key = nx + ',' + nz;
+          if (seen.has(key) || Math.abs(nx) > 47 || Math.abs(nz) > 47) continue;
+          if (isPositionBlocked(nx, nz, 0.48)) continue;
+          seen.add(key);
+          queue.push([nx, nz]);
+        }
+      }
+    }
+
+    // Move o robô em passos curtos; se houver obstáculo, tenta contorná-lo.
+    function moveEnemySolid(r, dirX, dirZ, dist) {
+      const radius = enemyBodyRadius(r);
+      const pos = r.group.position;
+      const steps = Math.max(1, Math.ceil(dist / 0.2));
+      const step = dist / steps;
+      const base = Math.atan2(dirZ, dirX);
+      r.turnSide = r.turnSide || (Math.random() < 0.5 ? 1 : -1);
+      for (let s = 0; s < steps; s++) {
+        let moved = false;
+        for (const off of [0, 0.5, 1.0, 1.5, 2.0, -0.5, -1.0, -1.5, -2.0]) {
+          const a = base + off * r.turnSide;
+          const nx = pos.x + Math.cos(a) * step;
+          const nz = pos.z + Math.sin(a) * step;
+          if (!isNpcBlocked(nx, nz, radius)) {
+            pos.x = nx;
+            pos.z = nz;
+            if (off < 0) r.turnSide = -r.turnSide;
+            moved = true;
+            break;
+          }
+        }
+        if (!moved) break;
+      }
+    }
+
+    function findFreeArenaPoint(minDistFromPlayer = 10, npcRadius = LETTER_RADIUS) {
+      if (npcReachable.length) {
+        const free = npcReachable.filter(([x, z]) => !isNpcBlocked(x, z, npcRadius) &&
+          Math.hypot(x - player.pos.x, z - player.pos.z) >= minDistFromPlayer &&
+          Math.abs(x) <= 41 && Math.abs(z) <= 41 &&
+          worldLetters.every(l => Math.hypot(x - l.mesh.position.x, z - l.mesh.position.z) > 4));
+        if (free.length) {
+          const [x, z] = free[Math.floor(Math.random() * free.length)];
+          return new THREE.Vector3(x, 2.45, z);
+        }
+      }
       for (let attempt = 0; attempt < 100; attempt++) {
         const lunar = activeArenaTheme === 'lunar_crater';
         const range = lunar ? 25.5 : 41;
@@ -6631,7 +6777,7 @@
       const glowColor = isTitan ? 0xff2a00 : (isRangedCombatMech ? 0xff3b1f : 0xff1e27);
 
       const group = new THREE.Group();
-      const spawnPos = findFreeArenaPoint(18);
+      const spawnPos = findFreeArenaPoint(18, 0.95 * scale);
       group.position.set(spawnPos.x, getEnemyGroundY(spawnPos.x, spawnPos.z), spawnPos.z);
 
       const maxHp = Math.round((45 + tier * 14) * (isTitan ? 2.4 : (isHeavy || isRangedCombatMech ? 1.6 : 1.0)));
@@ -7002,6 +7148,7 @@
         maxHp: maxHp,
         speed: (lvl.speed * 0.78) * (isTitan ? 0.75 : 1.0),
         radius: 1.15 * scale,
+        bodyScale: scale,
         damage: Math.round(10 + tier * 1.1),
         attackCooldown: 1.0,
         shootCooldown: 2.2 + Math.random() * 1.5,
@@ -7268,8 +7415,12 @@
         if (dist > 2.6) {
           const rx = r.group.position.x + toPlayer.x * r.speed * dt;
           const rz = r.group.position.z + toPlayer.z * r.speed * dt;
-          if (!isPositionBlocked(rx, r.group.position.z, r.radius, r.group.position.y)) r.group.position.x = rx;
-          if (!isPositionBlocked(r.group.position.x, rz, r.radius, r.group.position.y)) r.group.position.z = rz;
+          if (SOLID_NPC_THEMES.includes(activeArenaTheme)) {
+            moveEnemySolid(r, toPlayer.x, toPlayer.z, r.speed * dt);
+          } else {
+            if (!isPositionBlocked(rx, r.group.position.z, r.radius, r.group.position.y)) r.group.position.x = rx;
+            if (!isPositionBlocked(r.group.position.x, rz, r.radius, r.group.position.y)) r.group.position.z = rz;
+          }
         }
         // Atualiza a altura dos pés em cada passo para impedir que os robôs
         // atravessem o regolito ou caminhem abaixo da superfície das crateras.
@@ -7317,7 +7468,7 @@
             r.shootCooldown = 2.8;
             const epMesh = new THREE.Mesh(sharedProjGeo, enemyProjMat);
             epMesh.scale.setScalar(0.24);
-            epMesh.position.set(r.group.position.x, 2.2, r.group.position.z);
+            epMesh.position.set(r.group.position.x, r.group.position.y + 2.2, r.group.position.z);
             scene.add(epMesh);
             const aimDir = player.pos.clone().sub(epMesh.position).normalize();
             enemyProjectiles.push({ mesh: epMesh, vel: aimDir.multiplyScalar(24), damage: 10, life: 2.5 });
@@ -7525,6 +7676,8 @@
       camera.rotation.set(0, 0, 0);
       camera.position.copy(player.pos);
 
+      buildNpcColliders();
+      buildReachablePoints(0, spawnZ);
       spawnTargetWordLetters(lvl);
       const initialRobots = Math.min(3, lvl.maxEnemies);
       for (let i = 0; i < initialRobots; i++) {
